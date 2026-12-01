@@ -26,7 +26,6 @@
         type: $("#requestsMediaType"),
         typeContainer: $(".requestsSearch-type"),
         typeChips: $("#requestsTypeChips"),
-        typeChips: $("#requestsTypeChips"),
         searchButton: $("#requestsSearchButton"),
         status: $("#requestsStatus"),
         results: $("#requestsResults"),
@@ -39,6 +38,7 @@
         dialogOverview: d("#requestsDialogOverview"),
         tvScope: d("#requestsTvScope"),
         seasonList: d("#requestsSeasonList"),
+        seasonHint: d("#requestsSeasonHint"),
         episodeList: d("#requestsEpisodeList"),
         episodeIds: d("#requestsEpisodeIds"),
         quality: d("#requestsQuality"),
@@ -48,26 +48,30 @@
         submit: d("#requestsDialogSubmit")
     };
 
-    const DEFAULT_QUALITY = ["720p", "1080p", "4K"].map((name) => ({ name: name, description: "" }));
-    const MAX_SEASONS = 30;
+    const toOptions = (names) => names.map((name) => ({ name: name, description: "" }));
+    const DEFAULT_QUALITY = { video: toOptions(["720p", "1080p", "4K"]), music: toOptions(["MP3 320 kbps", "FLAC", "Hi-Res FLAC"]) };
+    const FALLBACK_SEASONS = 30; // when a show's season count can't be looked up
     const EPISODE_PATTERN = /^S\d{1,3}E\d{1,4}$/i;
+    const TRENDING_REFRESH_MS = 10 * 60 * 1000; // the server caches TMDB for an hour anyway
 
     const state = {
-        results: [],
+        results: [], // current search results (flat; cards index into it)
         trending: [], // trending titles (TMDB), shown while nothing is searched
         myRequests: [],
-        requested: new Map(), // mediaKey -> status
-        quality: DEFAULT_QUALITY,
+        requested: new Map(), // media key -> status of the user's own requests
+        quality: { video: DEFAULT_QUALITY.video, music: DEFAULT_QUALITY.music },
         media: { movie: true, tv: true, music: true },
-        // Configured statuses (id -> { name, color }); the first one is the "not processed yet"
-        // status in which users may still cancel.
+        // Configured statuses (id -> { name, color, icon }); the first one is the "not processed
+        // yet" status in which users may still cancel.
         statuses: new Map(),
         icons: new Map(), // icon key -> SVG path
         initialStatus: "Pending",
         dialogItem: null,
         lastFocus: null,
         searchController: null,
-        submitting: false
+        submitting: false,
+        trendingLoadedAt: 0,
+        lastRefresh: 0
     };
 
     // ---------- API ----------
@@ -130,27 +134,38 @@
         return value !== undefined && value !== null ? value : item[name.charAt(0).toUpperCase() + name.slice(1)];
     }
 
-    // ---------- helpers ----------
+    // ---------- media kinds ----------
 
-    // The requestable kinds: label, placeholder icon, and the values the server expects.
+    // label, placeholder icon, the values the server expects, and the row heading for results.
+    // "search"/"plural" are only used for the type picker, which offers movie, tv and music.
     const KINDS = {
-        movie: { label: "Movie", icon: "movie", category: "Movies", type: "Movie", search: "Movies", plural: "movies" },
-        tv: { label: "TV Show", icon: "tv", category: "TVShows", type: "TV Show", search: "TV Shows", plural: "TV shows" },
-        music: { label: "Album", icon: "album", category: "Music", type: "Album", search: "Music", plural: "music" }
+        movie: { label: "Movie", icon: "movie", category: "Movies", type: "Movie", search: "Movies", plural: "movies", row: "Movies" },
+        tv: { label: "TV Show", icon: "tv", category: "TVShows", type: "TV Show", search: "TV Shows", plural: "TV shows", row: "TV Shows" },
+        music: { label: "Album", icon: "album", category: "Music", type: "Album", search: "Music", plural: "music", row: "Albums" },
+        track: { label: "Track", icon: "audiotrack", category: "Music", type: "Track", row: "Tracks" }
     };
+    const PICKER_KINDS = ["movie", "tv", "music"];
+    const ROW_ORDER = ["movie", "tv", "music", "track"];
 
     function mediaKind(item) {
         const category = String(field(item, "mediaCategory") || "").toLowerCase();
         const type = String(field(item, "mediaType") || "").toLowerCase();
+        if (type === "track") {
+            return "track";
+        }
         if (category === "music" || type === "album") {
             return "music";
         }
         return category === "tvshows" || type.startsWith("tv") ? "tv" : "movie";
     }
 
-    function isTv(item) {
-        return mediaKind(item) === "tv";
-    }
+    const isMusic = (kind) => kind === "music" || kind === "track";
+
+    // Provider ids that identify a single track (tracks also carry their album's ids).
+    const TRACK_IDS = ["deezertrack", "musicbrainzrecording"];
+
+    // The search result or trending item behind each card (cards are discarded with their rows).
+    const cardItems = new WeakMap();
 
     // Provider-qualified keys ("movie|tmdb:123"), so a TMDb id never matches an unrelated TVDB id.
     // Falls back to the bare id for records without a provider id map.
@@ -158,6 +173,8 @@
         const kind = mediaKind(item);
         const ids = Object.entries(field(item, "providerIds") || {})
             .filter((pair) => pair[1])
+            // A track's album id would make every track of that album look requested.
+            .filter((pair) => kind !== "track" || TRACK_IDS.includes(pair[0].toLowerCase()))
             .map((pair) => `${kind}|${pair[0].toLowerCase()}:${String(pair[1]).toLowerCase()}`);
         if (ids.length) {
             return ids;
@@ -177,6 +194,8 @@
         }
         return undefined;
     }
+
+    // ---------- small helpers ----------
 
     // Class hook for custom CSS, e.g. .requestsStatus-in-progress.
     function statusClass(status) {
@@ -234,51 +253,73 @@
         return element;
     }
 
-    function qualityDescriptionFor(name) {
-        const option = state.quality.find((item) => item.name === name);
-        return option ? option.description : "";
-    }
-
-    // Quality picker in the request dialog, with the selected option's description underneath.
-    function fillQuality() {
-        fillSelect(el.quality, state.quality.map((option) => option.name));
-        showQualityDescription();
-    }
-
-    function showQualityDescription() {
-        el.qualityDescription.textContent = qualityDescriptionFor(el.quality.value);
-    }
-
     function setMessage(element, text, isError) {
         element.textContent = text || "";
         element.classList.toggle("requestsMessage-error", Boolean(isError));
     }
 
     function setButtonText(button, text) {
-        const label = button.querySelector("span") || button;
-        label.textContent = text;
+        (button.querySelector("span") || button).textContent = text;
     }
 
-    // ---------- settings ----------
-
-    function fillSelect(select, values, labels) {
+    function fillSelect(select, values) {
         const previous = select.value;
-        select.replaceChildren(...values.map(function (value, index) {
-            return new Option(labels ? labels[index] : value, value);
-        }));
+        select.replaceChildren(...values.map((value) => new Option(value, value)));
         if (values.includes(previous)) {
             select.value = previous;
         }
     }
 
-    // Media type picker: hidden with one enabled type, a dropdown (with "All") for two, and
-    // multi-select chips for three or more, so users can combine e.g. movies + TV but not music.
-    function enabledKinds() {
-        return Object.keys(KINDS).filter((kind) => state.media[kind]);
+    // ---------- icons (inline SVG; Jellyfin's icon font lacks most Material icons) ----------
+
+    // Paths come with the settings (the administrator picks one per status). These built-ins cover
+    // "In library", the moment before settings arrive, and the row scroll arrows.
+    const BUILTIN_ICONS = {
+        check: "M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z",
+        bookmark: "M17 3H7c-1.1 0-1.99.9-1.99 2L5 21l7-3 7 3V5c0-1.1-.9-2-2-2z",
+        left: "M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z",
+        right: "M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"
+    };
+
+    function svgIcon(key) {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("aria-hidden", "true");
+        svg.setAttribute("class", "requestsIcon");
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", state.icons.get(key) || BUILTIN_ICONS[key] || state.icons.get("bookmark") || BUILTIN_ICONS.bookmark);
+        svg.append(path);
+        return svg;
     }
 
+    // ---------- settings ----------
+
+    function readQuality(list) {
+        return (list || [])
+            .map((option) => (typeof option === "string"
+                ? { name: option, description: "" }
+                : { name: field(option, "name"), description: field(option, "description") || "" }))
+            .filter((option) => option.name);
+    }
+
+    // Movies/TV and music have separate quality lists.
+    const qualityList = (kind) => state.quality[isMusic(kind) ? "music" : "video"];
+
+    function fillQuality(kind) {
+        fillSelect(el.quality, qualityList(kind).map((option) => option.name));
+        showQualityDescription();
+    }
+
+    function showQualityDescription() {
+        const kind = state.dialogItem ? mediaKind(state.dialogItem) : "movie";
+        const option = qualityList(kind).find((item) => item.name === el.quality.value);
+        el.qualityDescription.textContent = option ? option.description : "";
+    }
+
+    // Media type picker: hidden with one enabled type, a dropdown (with "All") for two, and
+    // multi-select chips for three, so users can combine e.g. movies + TV but not music.
     function renderTypePicker() {
-        const kinds = enabledKinds();
+        const kinds = PICKER_KINDS.filter((kind) => state.media[kind]);
         const chipsMode = kinds.length >= 3;
         el.typeContainer.hidden = kinds.length <= 1 || chipsMode;
         el.typeChips.hidden = !chipsMode;
@@ -315,25 +356,19 @@
     async function loadSettings() {
         let settings;
         try {
-            // One call for everything the page needs.
-            settings = await api("Requests/Configuration/Client");
+            settings = await api("Requests/Configuration/Client"); // one call for everything
         } catch (_) {
-            fillQuality();
-            return; // Keep the defaults; the page still works.
+            return; // keep the defaults; the page still works
         }
 
         const statuses = field(settings, "statusOptions") || [];
         state.statuses = new Map(statuses.map((option) => [field(option, "id"), { name: field(option, "name"), color: field(option, "color"), icon: field(option, "icon") }]));
-        state.icons = new Map((field(settings, "statusIcons") || []).map((icon) => [field(icon, "key"), field(icon, "path")]));
+        state.icons = new Map((field(settings, "statusIcons") || []).map((item) => [field(item, "key"), field(item, "path")]));
         state.initialStatus = statuses.length ? field(statuses[0], "id") : "Pending";
 
-        const quality = (field(settings, "qualityOptions") || [])
-            .map((option) => (typeof option === "string"
-                ? { name: option, description: "" }
-                : { name: field(option, "name"), description: field(option, "description") || "" }))
-            .filter((option) => option.name);
-        state.quality = quality.length ? quality : DEFAULT_QUALITY;
-        fillQuality();
+        const video = readQuality(field(settings, "qualityOptions"));
+        const music = readQuality(field(settings, "musicQualityOptions"));
+        state.quality = { video: video.length ? video : DEFAULT_QUALITY.video, music: music.length ? music : DEFAULT_QUALITY.music };
 
         state.media = {
             movie: Boolean(field(settings, "movies")),
@@ -391,11 +426,10 @@
             heading.className = "requestsMine-title";
             heading.textContent = title + (year ? ` (${year})` : "");
 
-            // "TV Show · Season 1, 2 · 4K" / "Album · Artist".
+            // "TV Show · Season 1, 2 · 4K" / "Track · Artist · Album · FLAC" (quality name only).
             const details = document.createElement("div");
             details.className = "secondaryText";
-            // Quality title only; its description is shown when choosing a quality, not here.
-            details.textContent = [field(request, "mediaType"), field(request, "artist"), scopeLabel(request), field(request, "mediaQuality")]
+            details.textContent = [field(request, "mediaType"), field(request, "artist"), field(request, "album"), scopeLabel(request), field(request, "mediaQuality")]
                 .filter(Boolean).join(" · ");
 
             // The user's own note (full text on hover when it's cut off).
@@ -430,9 +464,7 @@
                 cancel.title = "Cancel request";
                 cancel.setAttribute("aria-label", `Cancel request for ${title}`);
                 cancel.append(icon("delete"));
-                cancel.addEventListener("click", function () {
-                    cancelRequest(request, cancel);
-                });
+                cancel.addEventListener("click", () => cancelRequest(request, cancel));
                 footer.append(cancel);
             }
 
@@ -468,8 +500,7 @@
     }
 
     async function cancelRequest(request, button) {
-        const title = field(request, "title") || "this item";
-        if (!window.confirm(`Cancel your request for ${title}?`)) {
+        if (!window.confirm(`Cancel your request for ${field(request, "title") || "this item"}?`)) {
             return;
         }
         button.disabled = true;
@@ -487,7 +518,7 @@
         }
     }
 
-    // ---------- search results ----------
+    // ---------- cards ----------
 
     function cardState(item) {
         if (field(item, "inLibrary")) {
@@ -497,43 +528,21 @@
         // (the server reports that as requestStatus on each search result).
         const mine = myStatusFor(item);
         const status = mine || field(item, "requestStatus");
-        if (status) {
-            // Same indicator markup Jellyfin uses for its own card badges (countIndicator gets the
-            // theme's accent background, like the played check), with a clear icon per status.
-            return {
-                inLibrary: false,
-                mine: Boolean(mine),
-                status: status,
-                text: mine ? statusLabel(status) : "Already requested",
-                icon: (state.statuses.get(status) || {}).icon || "bookmark",
-                indicatorClass: "countIndicator requestsIndicator",
-                statusClass: statusClass(status),
-                color: mine ? statusColor(status) : ""
-            };
+        if (!status) {
+            return null;
         }
-        return null;
-    }
-
-    // Icon SVG paths by key, delivered with the settings (the administrator picks one per
-    // status). Two built-ins cover "In library" and the moment before settings arrive.
-    const FALLBACK_ICONS = {
-        check: "M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z",
-        bookmark: "M17 3H7c-1.1 0-1.99.9-1.99 2L5 21l7-3 7 3V5c0-1.1-.9-2-2-2z"
-    };
-
-    function iconPath(key) {
-        return state.icons.get(key) || FALLBACK_ICONS[key] || state.icons.get("bookmark") || FALLBACK_ICONS.bookmark;
-    }
-
-    function svgIcon(key) {
-        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        svg.setAttribute("viewBox", "0 0 24 24");
-        svg.setAttribute("aria-hidden", "true");
-        svg.setAttribute("class", "requestsIcon");
-        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        path.setAttribute("d", iconPath(key));
-        svg.append(path);
-        return svg;
+        // Same indicator markup Jellyfin uses for its own card badges (countIndicator gets the
+        // theme's accent background, like the played check).
+        return {
+            inLibrary: false,
+            mine: Boolean(mine),
+            status: status,
+            text: mine ? statusLabel(status) : "Already requested",
+            icon: (state.statuses.get(status) || {}).icon || "bookmark",
+            indicatorClass: "countIndicator requestsIndicator",
+            statusClass: statusClass(status),
+            color: mine ? statusColor(status) : ""
+        };
     }
 
     function updateCard(card, item) {
@@ -541,7 +550,7 @@
         const stateLine = card.querySelector(".requestsCard-state");
         const current = cardState(item);
         indicators.replaceChildren();
-        stateLine.textContent = current ? current.text : " ";
+        stateLine.textContent = current ? current.text : " ";
         stateLine.className = "cardText cardTextCentered cardText-secondary requestsCard-state"
             + (current && current.statusClass ? " " + current.statusClass : "");
         stateLine.style.color = current && current.color ? current.color : "";
@@ -555,60 +564,191 @@
     }
 
     function refreshCardStates() {
-        [[el.results, state.results], [el.trending, state.trending]].forEach(function ([container, items]) {
-            container.querySelectorAll(".requestsCard").forEach(function (card) {
-                const item = items[Number(card.dataset.index)];
-                if (item) {
-                    updateCard(card, item);
-                }
-            });
+        page.querySelectorAll(".requestsCard").forEach(function (card) {
+            const item = cardItems.get(card);
+            if (item) {
+                updateCard(card, item);
+            }
         });
+    }
+
+    // Jellyfin's own row card classes (overflowPortraitCard/overflowSquareCard), as used by the
+    // home screen rows, so sizes and themes match.
+    function renderCard(item, index) {
+        const kind = mediaKind(item);
+        const square = isMusic(kind);
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = `card ${square ? "overflowSquareCard squareCard" : "overflowPortraitCard portraitCard"} card-hoverable requestsCard`;
+        cardItems.set(card, item);
+        card.style.setProperty("--i", String(Math.min(index % 20, 12))); // entrance stagger (CSS, capped)
+        const year = field(item, "productionYear");
+        card.setAttribute("aria-label", `${field(item, "name")}${year ? ` (${year})` : ""}`);
+
+        const box = document.createElement("div");
+        box.className = "cardBox cardBox-bottompadded";
+
+        const scalable = document.createElement("div");
+        scalable.className = "cardScalable";
+        const padder = document.createElement("div");
+        padder.className = `cardPadder ${square ? "cardPadder-square" : "cardPadder-portrait"}`;
+        const image = document.createElement("div");
+        image.className = `cardImageContainer coveredImage cardContent defaultCardBackground defaultCardBackground${(index % 5) + 1}`;
+        image.append(icon(KINDS[kind].icon, "cardImageIcon"));
+        const poster = field(item, "posterUrl");
+        if (poster) {
+            // A lazy <img> over the placeholder: off-screen posters don't download until scrolled
+            // to, each fades in once decoded, and a missing cover just leaves the placeholder.
+            image.classList.add("requestsCard-image");
+            const img = document.createElement("img");
+            img.alt = "";
+            img.loading = "lazy";
+            img.decoding = "async";
+            img.addEventListener("load", () => img.classList.add("is-loaded"), { once: true });
+            img.addEventListener("error", () => img.remove(), { once: true });
+            img.src = poster;
+            image.append(img);
+        }
+        const indicators = document.createElement("div");
+        indicators.className = "cardIndicators";
+        scalable.append(padder, image, indicators);
+
+        const name = document.createElement("div");
+        name.className = "cardText cardTextCentered cardText-first";
+        const bdi = document.createElement("bdi");
+        bdi.textContent = field(item, "name") || "Untitled";
+        name.append(bdi);
+
+        const secondary = document.createElement("div");
+        secondary.className = "cardText cardTextCentered cardText-secondary";
+        secondary.textContent = (isMusic(kind) ? [field(item, "artist"), year] : [year, KINDS[kind].label]).filter(Boolean).join(" · ");
+
+        const stateLine = document.createElement("div");
+        stateLine.className = "cardText cardTextCentered cardText-secondary requestsCard-state";
+
+        box.append(scalable, name, secondary, stateLine);
+        card.append(box);
+        updateCard(card, item);
+        return card;
+    }
+
+    // ---------- rows (search results and trending) ----------
+
+    // One horizontally scrolling row per group, with arrow buttons for mouse users (touch and
+    // trackpads scroll natively). groups: [{ title, items }]; returns the flat item list the
+    // cards index into.
+    function renderRows(container, groups) {
+        const flat = [];
+        const fragment = document.createDocumentFragment();
+        groups.filter((group) => group.items.length).forEach(function (group) {
+            const section = document.createElement("section");
+            section.className = "verticalSection requestsRow";
+
+            const header = document.createElement("div");
+            header.className = "requestsRow-header";
+            const heading = document.createElement("h2");
+            heading.className = "sectionTitle sectionTitle-cards requestsRow-title";
+            heading.textContent = group.title;
+            header.append(heading, scrollButton("left", "Scroll left"), scrollButton("right", "Scroll right"));
+
+            const scroller = document.createElement("div");
+            scroller.className = "itemsContainer scrollSlider focuscontainer-x requestsRow-items";
+            group.items.forEach(function (item) {
+                scroller.append(renderCard(item, flat.length));
+                flat.push(item);
+            });
+
+            section.append(header, scroller);
+            fragment.append(section);
+        });
+        container.replaceChildren(fragment);
+        container.querySelectorAll(".requestsRow").forEach(updateScrollButtons);
+        return flat;
+    }
+
+    function scrollButton(direction, label) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `paper-icon-button-light requestsRow-scroll requestsRow-${direction}`;
+        button.dataset.direction = direction;
+        button.title = label;
+        button.setAttribute("aria-label", label);
+        button.append(svgIcon(direction));
+        return button;
+    }
+
+    // Arrows are disabled at the ends (and both hidden when the row fits). Loading rows have none.
+    function updateScrollButtons(row) {
+        const scroller = row.querySelector(".requestsRow-items");
+        const left = row.querySelector(".requestsRow-left");
+        const right = row.querySelector(".requestsRow-right");
+        if (!scroller || !left || !right) {
+            return;
+        }
+        const max = scroller.scrollWidth - scroller.clientWidth;
+        row.classList.toggle("requestsRow-fits", max <= 1);
+        left.disabled = scroller.scrollLeft <= 1;
+        right.disabled = scroller.scrollLeft >= max - 1;
+    }
+
+    function groupByKind(items) {
+        return ROW_ORDER.map((kind) => ({ title: KINDS[kind].row, items: items.filter((item) => mediaKind(item) === kind) }));
+    }
+
+    // Placeholder row while a search runs (static, or shimmering when animations are on), with a
+    // titled header and spinner when given a title.
+    function showSkeletons(container, square, title) {
+        const shape = square ? "overflowSquareCard squareCard" : "overflowPortraitCard portraitCard";
+        const padder = square ? "cardPadder-square" : "cardPadder-portrait";
+        const row = document.createElement("div");
+        row.className = "itemsContainer scrollSlider requestsRow-items";
+        for (let index = 0; index < 8; index++) {
+            const card = document.createElement("div");
+            card.className = `card ${shape} requestsCard-skeleton`;
+            card.innerHTML = `<div class="cardBox"><div class="cardScalable"><div class="cardPadder ${padder}"></div>`
+                + '<div class="requestsSkeleton requestsSkeleton-poster"></div></div>'
+                + '<div class="requestsSkeleton requestsSkeleton-line"></div><div class="requestsSkeleton requestsSkeleton-line requestsSkeleton-short"></div></div>';
+            row.append(card);
+        }
+        row.setAttribute("aria-hidden", "true");
+
+        if (!title) {
+            container.replaceChildren(row);
+            return;
+        }
+        const section = document.createElement("section");
+        section.className = "verticalSection requestsRow requestsRow-loading";
+        const header = document.createElement("div");
+        header.className = "requestsRow-header";
+        const heading = document.createElement("h2");
+        heading.className = "sectionTitle sectionTitle-cards requestsRow-title";
+        heading.textContent = title;
+        const spinner = document.createElement("span");
+        spinner.className = "requestsSpinner";
+        spinner.setAttribute("role", "status");
+        spinner.setAttribute("aria-label", `Loading ${title.toLowerCase()}`);
+        header.append(heading, spinner);
+        section.append(header, row);
+        container.replaceChildren(section);
     }
 
     // ---------- trending (shown in place of results while nothing is searched) ----------
 
-    const TRENDING_REFRESH_MS = 10 * 60 * 1000; // the server caches TMDB for an hour anyway
-    let trendingLoadedAt = 0;
-
-    function renderTrending(movies, tvShows) {
-        state.trending = movies.concat(tvShows);
-        const fragment = document.createDocumentFragment();
-        let index = 0;
-        [["Trending movies", movies], ["Trending TV shows", tvShows]].forEach(function ([title, items]) {
-            if (!items.length) {
-                return;
-            }
-            const section = document.createElement("div");
-            section.className = "requestsTrending-section";
-            const heading = document.createElement("h3");
-            heading.className = "requestsTrending-title";
-            heading.textContent = title;
-            const row = document.createElement("div");
-            row.className = "itemsContainer vertical-wrap requestsResults";
-            items.forEach(function (item) {
-                row.append(renderCard(item, index++));
-            });
-            section.append(heading, row);
-            fragment.append(section);
-        });
-        el.trending.replaceChildren(fragment);
-    }
-
-    async function loadTrending(force) {
-        if (!force && Date.now() - trendingLoadedAt < TRENDING_REFRESH_MS) {
+    async function loadTrending() {
+        if (Date.now() - state.trendingLoadedAt < TRENDING_REFRESH_MS) {
             return;
         }
-        trendingLoadedAt = Date.now();
+        state.trendingLoadedAt = Date.now();
         try {
             const data = await api("Requests/Trending");
-            if (!field(data, "enabled")) {
-                state.trending = [];
-                el.trending.replaceChildren();
-            } else {
-                renderTrending(field(data, "movies") || [], field(data, "tvShows") || []);
-            }
+            state.trending = field(data, "enabled")
+                ? renderRows(el.trending, [
+                    { title: "Trending movies", items: field(data, "movies") || [] },
+                    { title: "Trending TV shows", items: field(data, "tvShows") || [] }
+                ])
+                : renderRows(el.trending, []);
         } catch (_) {
-            trendingLoadedAt = 0; // try again next time the page opens
+            state.trendingLoadedAt = 0; // try again next time the page opens
         }
         showIdleState();
     }
@@ -620,6 +760,7 @@
         }
         el.results.replaceChildren();
         el.trending.hidden = state.trending.length === 0;
+        el.trending.querySelectorAll(".requestsRow").forEach(updateScrollButtons);
     }
 
     // Every time the page opens it starts fresh: empty search box, trending instead of old results.
@@ -635,79 +776,7 @@
         showIdleState();
     }
 
-    function renderCard(item, index) {
-        const card = document.createElement("button");
-        card.type = "button";
-        const music = mediaKind(item) === "music";
-        // Album covers are square; movie/TV posters portrait (Jellyfin's own card shapes).
-        card.className = `card ${music ? "squareCard" : "portraitCard"} card-hoverable requestsCard`;
-        card.dataset.index = String(index);
-        card.style.setProperty("--i", String(Math.min(index, 12))); // entrance stagger (CSS, capped)
-        const year = field(item, "productionYear");
-        card.setAttribute("aria-label", `${field(item, "name")}${year ? ` (${year})` : ""}`);
-
-        const box = document.createElement("div");
-        box.className = "cardBox cardBox-bottompadded";
-
-        const scalable = document.createElement("div");
-        scalable.className = "cardScalable";
-        const padder = document.createElement("div");
-        padder.className = `cardPadder ${music ? "cardPadder-square" : "cardPadder-portrait"}`;
-        const image = document.createElement("div");
-        const poster = field(item, "posterUrl");
-        if (poster) {
-            // A lazy <img> instead of a background image: off-screen posters don't download until
-            // scrolled to, and each fades in once decoded.
-            image.className = "cardImageContainer coveredImage cardContent requestsCard-image";
-            const img = document.createElement("img");
-            img.alt = "";
-            img.loading = "lazy";
-            img.decoding = "async";
-            img.addEventListener("load", () => img.classList.add("is-loaded"), { once: true });
-            img.addEventListener("error", () => img.remove(), { once: true });
-            img.src = poster;
-            image.append(img);
-        } else {
-            image.className = `cardImageContainer coveredImage cardContent defaultCardBackground defaultCardBackground${(index % 5) + 1}`;
-            image.append(icon(KINDS[mediaKind(item)].icon, "cardImageIcon"));
-        }
-        const indicators = document.createElement("div");
-        indicators.className = "cardIndicators";
-        scalable.append(padder, image, indicators);
-
-        const name = document.createElement("div");
-        name.className = "cardText cardTextCentered cardText-first";
-        const bdi = document.createElement("bdi");
-        bdi.textContent = field(item, "name") || "Untitled";
-        name.append(bdi);
-
-        const secondary = document.createElement("div");
-        secondary.className = "cardText cardTextCentered cardText-secondary";
-        secondary.textContent = [year, KINDS[mediaKind(item)].label, field(item, "artist")].filter(Boolean).join(" · ");
-
-        const stateLine = document.createElement("div");
-        stateLine.className = "cardText cardTextCentered cardText-secondary requestsCard-state";
-
-        box.append(scalable, name, secondary, stateLine);
-        card.append(box);
-        updateCard(card, item);
-        return card;
-    }
-
-    // Placeholder cards while searching (static, or shimmering when animations are on).
-    function showSkeletons() {
-        const fragment = document.createDocumentFragment();
-        for (let index = 0; index < 6; index++) {
-            const card = document.createElement("div");
-            card.className = "card portraitCard requestsCard-skeleton";
-            card.setAttribute("aria-hidden", "true");
-            card.innerHTML = '<div class="cardBox"><div class="cardScalable"><div class="cardPadder cardPadder-portrait"></div>'
-                + '<div class="requestsSkeleton requestsSkeleton-poster"></div></div>'
-                + '<div class="requestsSkeleton requestsSkeleton-line"></div><div class="requestsSkeleton requestsSkeleton-line requestsSkeleton-short"></div></div>';
-            fragment.append(card);
-        }
-        el.results.replaceChildren(fragment);
-    }
+    // ---------- search ----------
 
     async function search(query) {
         if (state.searchController) {
@@ -719,26 +788,52 @@
         setMessage(el.status, "Searching...");
         el.searchButton.disabled = true;
         el.trending.hidden = true; // results take trending's place
-        showSkeletons();
+        state.results = [];
+
+        // Music comes from a different (slower) source, so it's searched separately: movies and TV
+        // show up as soon as they're ready and music fills in its own rows when it arrives.
+        const types = selectedTypes();
+        const parts = types === "All"
+            ? PICKER_KINDS.filter((kind) => state.media[kind]).map((kind) => KINDS[kind].search)
+            : types.split(",");
+        const groups = [
+            { types: parts.filter((type) => type !== KINDS.music.search), box: document.createElement("div") },
+            { types: parts.filter((type) => type === KINDS.music.search), box: document.createElement("div"), music: true }
+        ].filter((group) => group.types.length);
+        el.results.replaceChildren(...groups.map((group) => group.box));
+        groups.forEach((group) => showSkeletons(group.box, group.music, group.music ? "Music" : ""));
+
+        const failures = [];
+        await Promise.all(groups.map(async function (group) {
+            try {
+                const results = await api(
+                    `Requests/Search?query=${encodeURIComponent(query)}&mediaType=${encodeURIComponent(group.types.join(","))}`,
+                    { signal: controller.signal });
+                if (controller.signal.aborted) {
+                    return;
+                }
+                const items = renderRows(group.box, groupByKind(Array.isArray(results) ? results : []));
+                state.results = state.results.concat(items);
+            } catch (error) {
+                if (error.name === "AbortError") {
+                    return;
+                }
+                group.box.replaceChildren();
+                failures.push(error.message || "Search failed.");
+            }
+        }));
 
         try {
-            const results = await api(
-                `Requests/Search?query=${encodeURIComponent(query)}&mediaType=${encodeURIComponent(selectedTypes())}`,
-                { signal: controller.signal });
-            state.results = Array.isArray(results) ? results : [];
-
-            const fragment = document.createDocumentFragment();
-            state.results.forEach((item, index) => fragment.append(renderCard(item, index)));
-            el.results.replaceChildren(fragment);
-            setMessage(el.status, state.results.length
-                ? `${state.results.length} result${state.results.length === 1 ? "" : "s"}`
-                : `No results found for "${query}".`);
-        } catch (error) {
-            if (error.name === "AbortError") {
+            if (controller.signal.aborted) {
                 return;
             }
-            el.results.replaceChildren();
-            setMessage(el.status, error.message || "Search failed.", true);
+            const count = state.results.length;
+            if (failures.length && !count) {
+                setMessage(el.status, failures[0], true);
+            } else {
+                setMessage(el.status, (count ? `${count} result${count === 1 ? "" : "s"}` : `No results found for "${query}".`)
+                    + (failures.length ? ` (some results couldn't be loaded: ${failures[0]})` : ""), failures.length > 0);
+            }
         } finally {
             if (state.searchController === controller) {
                 state.searchController = null;
@@ -749,13 +844,9 @@
 
     // ---------- request dialog ----------
 
-    function buildSeasonList() {
-        if (el.seasonList.childElementCount) {
-            el.seasonList.querySelectorAll("input").forEach((box) => { box.checked = false; });
-            return;
-        }
+    function buildSeasonList(count) {
         const fragment = document.createDocumentFragment();
-        for (let season = 1; season <= MAX_SEASONS; season++) {
+        for (let season = 1; season <= count; season++) {
             const label = document.createElement("label");
             label.className = "requestsChoice";
             const box = document.createElement("input");
@@ -766,7 +857,29 @@
             label.append(box, text);
             fragment.append(label);
         }
-        el.seasonList.append(fragment);
+        el.seasonList.replaceChildren(fragment);
+    }
+
+    // The real number of seasons, looked up by the server (cached there); a generous fallback
+    // list when it's unknown.
+    async function loadSeasons(item) {
+        const ids = field(item, "providerIds") || {};
+        const pick = (key) => Object.entries(ids).find((pair) => pair[0].toLowerCase() === key)?.[1] || "";
+        const query = new URLSearchParams({ tmdb: pick("tmdb"), tvdb: pick("tvdb"), imdb: pick("imdb") });
+
+        el.seasonList.replaceChildren();
+        el.seasonHint.textContent = "Loading seasons...";
+        let count = null;
+        try {
+            count = field(await api(`Requests/Search/Seasons?${query}`), "seasons");
+        } catch (_) {
+            // fall through to the fallback list
+        }
+        if (state.dialogItem !== item) {
+            return; // the dialog moved on to another title meanwhile
+        }
+        buildSeasonList(count || FALLBACK_SEASONS);
+        el.seasonHint.textContent = count ? `${count} season${count === 1 ? "" : "s"}` : "Couldn't find how many seasons this show has.";
     }
 
     function selectedScope() {
@@ -777,6 +890,7 @@
     function syncScopeVisibility() {
         const scope = selectedScope();
         el.seasonList.hidden = scope !== "SeasonSelection";
+        el.seasonHint.hidden = scope !== "SeasonSelection";
         el.episodeList.hidden = scope !== "EpisodeSelection";
     }
 
@@ -789,13 +903,9 @@
         const current = cardState(item);
 
         el.dialogTitle.textContent = (field(item, "name") || "Request") + (year ? ` (${year})` : "");
-        el.dialogMeta.textContent = [KINDS[kind].label, field(item, "artist"), field(item, "sourceProvider")].filter(Boolean).join(" · ");
-        el.dialogPoster.classList.toggle("requestsDialog-poster-square", kind === "music");
-        // Video qualities (720p, 4K, ...) don't apply to albums.
-        el.quality.closest(".selectContainer").hidden = kind === "music";
-        el.qualityDescription.hidden = kind === "music";
+        el.dialogMeta.textContent = [KINDS[kind].label, field(item, "artist"), field(item, "album"), field(item, "sourceProvider")].filter(Boolean).join(" · ");
         el.dialogOverview.textContent = field(item, "overview") || "No overview available.";
-
+        el.dialogPoster.classList.toggle("requestsDialog-poster-square", isMusic(kind));
         const poster = field(item, "posterUrl");
         el.dialogPoster.style.backgroundImage = poster ? cssUrl(poster) : "";
         el.dialogPoster.classList.toggle("defaultCardBackground", !poster);
@@ -803,20 +913,20 @@
         el.tvScope.hidden = !tv;
         if (tv) {
             dialog.querySelector('input[name="requestsTvScope"][value="EntireSeries"]').checked = true;
-            buildSeasonList();
             el.episodeIds.value = "";
             syncScopeVisibility();
+            loadSeasons(item);
         }
 
-        fillQuality();
+        fillQuality(kind);
         el.note.value = "";
 
-        // Movies and albums: one request, and nothing to request once in the library.
+        // Movies, albums and tracks: one request, nothing to request once in the library.
         // TV shows: still allow requests for missing seasons/episodes.
         let blocked = "";
         let note = "";
         const who = current && current.mine ? "You already requested" : "Someone already requested";
-        const noun = kind === "music" ? "album" : "movie";
+        const noun = KINDS[kind].label.toLowerCase();
         if (current && !tv) {
             blocked = current.inLibrary
                 ? `This ${noun} is already in the library.`
@@ -831,7 +941,8 @@
         setButtonText(el.submit, "Submit Request");
 
         dialog.hidden = false;
-        (tv ? dialog.querySelector('input[name="requestsTvScope"]:checked') : kind === "music" ? el.note : el.quality).focus();
+        d(".formDialogContent").scrollTop = 0;
+        (tv ? dialog.querySelector('input[name="requestsTvScope"]:checked') : el.quality).focus();
     }
 
     function closeDialog() {
@@ -847,8 +958,10 @@
 
     function buildPayload(item) {
         const kind = mediaKind(item);
-        const tv = kind === "tv";
-        const scope = tv ? selectedScope() : kind === "music" ? "EntireAlbum" : "EntireMovie";
+        const scope = kind === "tv" ? selectedScope()
+            : kind === "music" ? "EntireAlbum"
+                : kind === "track" ? "Track"
+                    : "EntireMovie";
         const seasons = scope === "SeasonSelection"
             ? Array.from(el.seasonList.querySelectorAll("input:checked")).map((box) => Number(box.value))
             : [];
@@ -881,12 +994,13 @@
             sourceProvider: field(item, "sourceProvider") || "",
             mediaCategory: KINDS[kind].category,
             artist: field(item, "artist") || "",
+            album: field(item, "album") || "",
             requestScope: scope,
             requestedSeasonNumbers: seasons,
             requestedEpisodeIds: episodes,
             requestedEpisodeNames: episodes,
             note: el.note.value.trim(),
-            mediaQuality: kind === "music" ? "" : el.quality.value || ""
+            mediaQuality: el.quality.value || ""
         };
     }
 
@@ -921,7 +1035,7 @@
         }
     }
 
-    // ---------- wiring ----------
+    // ---------- wiring (runs once) ----------
 
     el.form.addEventListener("submit", function (event) {
         event.preventDefault();
@@ -933,15 +1047,30 @@
         }
     });
 
-    // One delegated listener per card container (search results and trending).
-    [[el.results, () => state.results], [el.trending, () => state.trending]].forEach(function ([container, items]) {
+    // One delegated listener per card container (search results and trending): opening cards
+    // and the row arrows.
+    [el.results, el.trending].forEach(function (container) {
         container.addEventListener("click", function (event) {
-            const card = event.target instanceof Element ? event.target.closest(".requestsCard") : null;
-            const item = card && items()[Number(card.dataset.index)];
+            const target = event.target instanceof Element ? event.target : null;
+            const arrow = target && target.closest(".requestsRow-scroll");
+            if (arrow) {
+                const scroller = arrow.closest(".requestsRow").querySelector(".requestsRow-items");
+                scroller.scrollBy({ left: (arrow.dataset.direction === "left" ? -1 : 1) * scroller.clientWidth * 0.85, behavior: "smooth" });
+                return;
+            }
+            const card = target && target.closest(".requestsCard");
+            const item = card && cardItems.get(card);
             if (item) {
                 openDialog(item, card);
             }
         });
+        // Scroll events don't bubble; capture them to keep each row's arrows up to date.
+        container.addEventListener("scroll", function (event) {
+            const row = event.target instanceof Element && event.target.closest(".requestsRow");
+            if (row) {
+                updateScrollButtons(row);
+            }
+        }, { capture: true, passive: true });
     });
 
     // Clearing the search box brings trending back.
@@ -986,17 +1115,14 @@
 
     // Themes give the search box, type picker and raised button different heights; match the
     // picker and button to the search box (they're already bottom-aligned) so the row lines up.
-    let alignedHeight = 0;
     function alignSearchControls() {
-        // Skip while the page is closed (no layout work), and when nothing changed.
         if (page.closest("[hidden]")) {
-            return;
+            return; // page closed: no layout work
         }
         const height = el.input.offsetHeight;
-        if (!height || height === alignedHeight) {
+        if (!height) {
             return;
         }
-        alignedHeight = height;
         [el.searchButton, el.type].forEach(function (control) {
             control.style.boxSizing = "border-box";
             control.style.height = height + "px";
@@ -1005,27 +1131,42 @@
         });
     }
 
-    window.addEventListener("resize", alignSearchControls);
+    let resizeFrame = 0;
+    window.addEventListener("resize", function () {
+        if (page.closest("[hidden]") || resizeFrame) {
+            return;
+        }
+        resizeFrame = window.requestAnimationFrame(function () {
+            resizeFrame = 0;
+            alignSearchControls();
+            page.querySelectorAll(".requestsRow").forEach(updateScrollButtons);
+        });
+    }, { passive: true });
 
-    let lastRefresh = 0;
     function show() {
         window.requestAnimationFrame(alignSearchControls);
         window.setTimeout(alignSearchControls, 250);
         resetSearch();
         // Cheap refresh so admin setting changes and status updates show up when reopening.
-        const now = Date.now();
-        if (now - lastRefresh > 5000) {
-            lastRefresh = now;
+        if (Date.now() - state.lastRefresh > 5000) {
+            state.lastRefresh = Date.now();
             loadSettings();
             loadMyRequests();
-            loadTrending(false);
+            loadTrending();
         }
         el.input.focus({ preventScroll: true });
     }
 
+    // Closing also drops the search results, so their cards and decoded posters don't stay in
+    // memory behind the hidden page (the next open starts fresh anyway).
+    function hide() {
+        closeDialog();
+        resetSearch();
+    }
+
     window.RequestsPage = {
         show: show,
-        hide: closeDialog,
+        hide: hide,
         hasOpenDialog: () => !dialog.hidden
     };
 }());

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Jellyfin.Plugin.Requests.Models;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.Requests.Services;
 
@@ -19,12 +20,14 @@ public sealed class RequestService
 
     private readonly List<MediaRequest> _requests;
     private readonly string _filePath;
+    private readonly ILogger? _logger;
 
-    public RequestService(string pluginConfigurationPath)
+    public RequestService(string pluginConfigurationPath, ILogger? logger = null)
     {
         var directory = Path.Combine(pluginConfigurationPath, "Requests");
         Directory.CreateDirectory(directory);
         _filePath = Path.Combine(directory, "requests.json");
+        _logger = logger;
         _requests = Load();
     }
 
@@ -138,14 +141,20 @@ public sealed class RequestService
     /// Returns the status of an existing request (by any user) for the given title, or null.
     /// A request for the whole movie/series wins over season or episode requests.
     /// </summary>
-    public string? FindExistingStatus(MediaCategory category, string providerId, IReadOnlyDictionary<string, string> providerIds)
+    public string? FindExistingStatus(MediaCategory category, string mediaType, string providerId, IReadOnlyDictionary<string, string> providerIds)
     {
         var probe = new MediaRequest { ProviderId = providerId ?? string.Empty, ProviderIds = new(providerIds, StringComparer.OrdinalIgnoreCase) };
+        var isTrack = string.Equals(mediaType, "Track", StringComparison.OrdinalIgnoreCase);
 
         lock (_syncRoot)
         {
             var matches = _requests
                 .Where(request => request.MediaCategory == category && HasMatchingProviderId(request, probe))
+                // A track counts as requested if that track, or its whole album, was requested; an
+                // album isn't "requested" just because one of its tracks was.
+                .Where(request => isTrack
+                    ? request.RequestScope == RequestScope.EntireAlbum || SameRecording(request, probe)
+                    : request.RequestScope != RequestScope.Track)
                 .ToList();
             if (matches.Count == 0)
             {
@@ -156,6 +165,10 @@ public sealed class RequestService
             return (whole ?? matches[0]).Status;
         }
     }
+
+    // Tracks share their album's id, so tracks are told apart by their own track id.
+    private static bool SameRecording(MediaRequest left, MediaRequest right)
+        => MusicIds.SameTrack(left.ProviderIds, right.ProviderIds);
 
     private List<MediaRequest> Load()
     {
@@ -175,6 +188,19 @@ public sealed class RequestService
         }
         catch (Exception exception) when (exception is JsonException or IOException)
         {
+            // Starting empty would make the next save overwrite every request, so keep the
+            // unreadable file next to it for recovery.
+            var backup = $"{_filePath}.unreadable-{DateTime.UtcNow:yyyyMMddHHmmss}";
+            try
+            {
+                File.Copy(_filePath, backup, true);
+            }
+            catch (IOException)
+            {
+                backup = "(could not be copied)";
+            }
+
+            _logger?.LogError("Requests: could not read {Path} ({Message}); a copy was saved as {Backup} and the list starts empty.", _filePath, exception.Message, backup);
             return new List<MediaRequest>();
         }
     }
@@ -215,6 +241,7 @@ public sealed class RequestService
                     && request.RequestedSeasonNumbers.Intersect(candidate.RequestedSeasonNumbers).Any(),
                 RequestScope.EpisodeSelection => request.RequestScope == RequestScope.EpisodeSelection
                     && request.RequestedEpisodeIds.Intersect(candidate.RequestedEpisodeIds, StringComparer.OrdinalIgnoreCase).Any(),
+                RequestScope.Track => request.RequestScope == RequestScope.Track && SameRecording(request, candidate),
                 _ => false
             };
 
@@ -281,16 +308,17 @@ public sealed class RequestService
             MediaCategory.TVShows => request.RequestScope is RequestScope.SeasonSelection or RequestScope.EpisodeSelection
                 ? request.RequestScope
                 : RequestScope.EntireSeries,
-            MediaCategory.Music => RequestScope.EntireAlbum,
+            MediaCategory.Music => request.RequestScope == RequestScope.Track ? RequestScope.Track : RequestScope.EntireAlbum,
             _ => RequestScope.EntireMovie
         };
         request.Artist = request.Artist?.Trim() ?? string.Empty;
+        request.Album = request.Album?.Trim() ?? string.Empty;
     }
 
     public static MediaCategory CategoryFromMediaType(string? mediaType) => (mediaType ?? string.Empty).Trim().ToLowerInvariant() switch
     {
         var type when type.StartsWith("tv", StringComparison.Ordinal) => MediaCategory.TVShows,
-        "album" or "music" => MediaCategory.Music,
+        "album" or "track" or "music" => MediaCategory.Music,
         _ => MediaCategory.Movies
     };
 

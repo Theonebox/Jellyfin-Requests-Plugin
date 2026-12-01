@@ -18,6 +18,7 @@ namespace Jellyfin.Plugin.Requests.Controllers;
 public sealed class RequestController : ControllerBase
 {
     private const int MaxNoteLength = 1000;
+    private const int MaxListItems = 500; // seasons or episodes in one request
 
     private readonly RequestService _requests;
     private readonly IUserManager _userManager;
@@ -103,23 +104,27 @@ public sealed class RequestController : ControllerBase
         {
             UserId = userId.Value.ToString("N"),
             UserName = userName,
-            MediaId = model.MediaId?.Trim() ?? string.Empty,
-            Title = model.Title.Trim(),
-            MediaType = RequestService.MediaTypeLabel(category),
-            Overview = model.Overview?.Trim() ?? string.Empty,
-            PosterUrl = model.PosterUrl?.Trim() ?? string.Empty,
-            ProviderId = model.ProviderId?.Trim() ?? string.Empty,
-            ProviderIds = model.ProviderIds ?? new Dictionary<string, string>(),
+            MediaId = Clip(model.MediaId, 200),
+            Title = Clip(model.Title, 300),
+            MediaType = model.RequestScope == RequestScope.Track && category == MediaCategory.Music ? "Track" : RequestService.MediaTypeLabel(category),
+            Overview = Clip(model.Overview, 2000),
+            PosterUrl = WebUrl(model.PosterUrl),
+            ProviderId = Clip(model.ProviderId, 200),
+            ProviderIds = (model.ProviderIds ?? new Dictionary<string, string>())
+                .Where(pair => pair.Key is { Length: > 0 and <= 50 } && pair.Value is { Length: > 0 and <= 200 })
+                .Take(20)
+                .ToDictionary(pair => pair.Key, pair => pair.Value),
             ProductionYear = model.ProductionYear,
-            SourceProvider = model.SourceProvider?.Trim() ?? string.Empty,
-            Artist = model.Artist?.Trim() ?? string.Empty,
+            SourceProvider = Clip(model.SourceProvider, 100),
+            Artist = Clip(model.Artist, 300),
+            Album = Clip(model.Album, 300),
             MediaCategory = category,
             RequestScope = model.RequestScope ?? RequestScope.EntireMovie, // corrected per category by RequestService
-            RequestedSeasonNumbers = model.RequestedSeasonNumbers ?? new List<int>(),
-            RequestedEpisodeIds = model.RequestedEpisodeIds ?? new List<string>(),
-            RequestedEpisodeNames = model.RequestedEpisodeNames ?? new List<string>(),
+            RequestedSeasonNumbers = (model.RequestedSeasonNumbers ?? new List<int>()).Take(MaxListItems).ToList(),
+            RequestedEpisodeIds = (model.RequestedEpisodeIds ?? new List<string>()).Take(MaxListItems).Select(value => Clip(value, 50)).ToList(),
+            RequestedEpisodeNames = (model.RequestedEpisodeNames ?? new List<string>()).Take(MaxListItems).Select(value => Clip(value, 300)).ToList(),
             Note = model.Note ?? string.Empty,
-            MediaQuality = model.MediaQuality ?? string.Empty
+            MediaQuality = Clip(model.MediaQuality, 100)
         };
 
         try
@@ -198,6 +203,22 @@ public sealed class RequestController : ControllerBase
 
     private ObjectResult Forbidden(string message) => StatusCode(StatusCodes.Status403Forbidden, new { error = message });
 
+    // Everything in a request comes from the client and is stored for good, so it's bounded.
+    private static string Clip(string? value, int maxLength)
+    {
+        var text = value?.Trim() ?? string.Empty;
+        return text.Length <= maxLength ? text : text[..maxLength];
+    }
+
+    // Posters are shown as images on the admin page; only plain web addresses are kept.
+    private static string WebUrl(string? value)
+    {
+        var text = Clip(value, 1000);
+        return Uri.TryCreate(text, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp)
+            ? text
+            : string.Empty;
+    }
+
     private Guid? CurrentUserId()
     {
         var userId = User.GetUserId();
@@ -245,6 +266,9 @@ public sealed class CreateRequestModel
 
     [JsonPropertyName("artist")]
     public string? Artist { get; set; }
+
+    [JsonPropertyName("album")]
+    public string? Album { get; set; }
 
     [JsonPropertyName("mediaCategory")]
     public MediaCategory? MediaCategory { get; set; }

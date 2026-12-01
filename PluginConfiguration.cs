@@ -21,6 +21,16 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public string[] MediaQualityOptions { get; set; } = DefaultQualityOptions;
 
+    /// <summary>Quality options for music requests (separate from the movie/TV list).</summary>
+    public QualityOption[] MusicQualityOptions { get; set; } = DefaultMusicQualityOptions();
+
+    public static QualityOption[] DefaultMusicQualityOptions() => new[]
+    {
+        new QualityOption("MP3 320 kbps", string.Empty),
+        new QualityOption("FLAC", "Lossless"),
+        new QualityOption("Hi-Res FLAC", "24-bit")
+    };
+
     /// <summary>
     /// Request statuses, in display order. The first one is given to new requests, and users can
     /// cancel their own requests only while they are still in it.

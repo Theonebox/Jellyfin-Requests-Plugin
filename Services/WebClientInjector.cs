@@ -24,7 +24,11 @@ public static partial class WebClientInjector
     public static string ScriptTag =>
         $"<script {Marker} defer src=\"../Requests/Web/requests-navigation.js?v={Version}\"></script>";
 
-    private static string Version => typeof(WebClientInjector).Assembly.GetName().Version?.ToString() ?? "1";
+    // Cache-busting token for the page's scripts and stylesheet (served with a one-day cache). The
+    // module version id changes with every build that changes anything, embedded files included,
+    // unlike the assembly version, which stays the same across rebuilds and would let browsers
+    // keep running an old script for up to a day.
+    private static string Version { get; } = typeof(WebClientInjector).Assembly.ManifestModule.ModuleVersionId.ToString("N")[..12];
 
     /// <summary>Returns <paramref name="html"/> with exactly one current Requests script tag before &lt;/body&gt;.</summary>
     public static string Inject(string html, out bool changed)

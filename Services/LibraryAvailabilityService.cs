@@ -12,7 +12,9 @@ namespace Jellyfin.Plugin.Requests.Services;
 /// In-memory index of the provider ids of every movie, series and album in the library, used to mark
 /// search results "In library" and to recognise different search results as the same title.
 /// Keys are type- and provider-qualified ("Movies|tmdb:123"), so a TMDb id can't match an
-/// unrelated TVDB id and a movie can't match a series that shares a TMDb number.
+/// unrelated TVDB id and a movie can't match a series that shares a TMDb number. Albums are also
+/// indexed by name and album artist, because music search results (Deezer) carry no ids the
+/// library knows.
 /// Built by <see cref="LibraryAvailabilityTask"/> and kept current from library events.
 /// </summary>
 public sealed class LibraryAvailabilityService
@@ -55,8 +57,11 @@ public sealed class LibraryAvailabilityService
         }
     }
 
-    /// <summary>The library movie/series that has any of these provider ids, if any.</summary>
-    public Guid? FindItem(MediaCategory category, IReadOnlyDictionary<string, string> providerIds)
+    /// <summary>
+    /// The library item that has any of these provider ids, if any. For music, the album's name and
+    /// artist are tried too (for a track: the name of its album).
+    /// </summary>
+    public Guid? FindItem(MediaCategory category, IReadOnlyDictionary<string, string> providerIds, string? albumName = null, string? artist = null)
     {
         lock (_syncRoot)
         {
@@ -68,7 +73,11 @@ public sealed class LibraryAvailabilityService
                 }
             }
 
-            return null;
+            return category == MediaCategory.Music
+                && NameKey(albumName, artist) is { } nameKey
+                && _itemByKey.TryGetValue(nameKey, out var albumId)
+                ? albumId
+                : null;
         }
     }
 
@@ -108,28 +117,40 @@ public sealed class LibraryAvailabilityService
     {
         if (_entries.Remove(itemId, out var entry))
         {
-            foreach (var (provider, id) in entry.Ids)
+            foreach (var key in entry.Keys)
             {
-                _itemByKey.Remove(Key(entry.Category, provider, id));
+                // Two items can share a key (e.g. the same movie in two libraries); only drop the
+                // key if it still points at the removed item.
+                if (_itemByKey.TryGetValue(key, out var owner) && owner == itemId)
+                {
+                    _itemByKey.Remove(key);
+                }
             }
         }
     }
 
     private static void Index(BaseItem item, Dictionary<string, Guid> itemByKey, Dictionary<Guid, Entry> entries)
     {
+        var category = CategoryOf(item)!.Value;
         var ids = (item.ProviderIds ?? new Dictionary<string, string>())
             .Where(pair => !string.IsNullOrWhiteSpace(pair.Value))
             .ToDictionary(pair => pair.Key, pair => pair.Value.Trim(), StringComparer.OrdinalIgnoreCase);
-        if (ids.Count == 0)
+        var keys = ids.Select(pair => Key(category, pair.Key, pair.Value)).ToList();
+        if (item is MusicAlbum album
+            && NameKey(album.Name, album.AlbumArtists.FirstOrDefault() ?? album.Artists.FirstOrDefault()) is { } nameKey)
+        {
+            keys.Add(nameKey);
+        }
+
+        if (keys.Count == 0)
         {
             return;
         }
 
-        var entry = new Entry(CategoryOf(item)!.Value, ids);
-        entries[item.Id] = entry;
-        foreach (var (provider, id) in ids)
+        entries[item.Id] = new Entry(ids, keys);
+        foreach (var key in keys)
         {
-            itemByKey[Key(entry.Category, provider, id)] = item.Id;
+            itemByKey[key] = item.Id;
         }
     }
 
@@ -144,5 +165,15 @@ public sealed class LibraryAvailabilityService
     private static string Key(MediaCategory category, string provider, string id)
         => category + "|" + provider.Trim() + ":" + id.Trim();
 
-    private sealed record Entry(MediaCategory Category, Dictionary<string, string> Ids);
+    // "Music|name:rumours|fleetwoodmac": case, spacing and punctuation don't matter.
+    private static string? NameKey(string? album, string? artist)
+    {
+        var (name, by) = (Normalize(album), Normalize(artist));
+        return name.Length == 0 || by.Length == 0 ? null : $"Music|name:{name}|{by}";
+    }
+
+    private static string Normalize(string? text)
+        => new string((text ?? string.Empty).Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+
+    private sealed record Entry(Dictionary<string, string> Ids, List<string> Keys);
 }

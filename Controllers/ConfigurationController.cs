@@ -29,6 +29,7 @@ public sealed partial class ConfigurationController : ControllerBase
         return Ok(new
         {
             qualityOptions = QualityOptions(),
+            musicQualityOptions = MusicQualityOptions(),
             movies = configuration?.EnableMovies ?? true,
             tvShows = configuration?.EnableTvShows ?? true,
             music = configuration?.EnableMusic ?? true,
@@ -58,6 +59,9 @@ public sealed partial class ConfigurationController : ControllerBase
             ? options
             : PluginConfiguration.DefaultQualityOptions.Select(name => new QualityOption(name, string.Empty)).ToArray();
 
+    private static QualityOption[] MusicQualityOptions()
+        => Clean(Configuration?.MusicQualityOptions) is { Length: > 0 } options ? options : PluginConfiguration.DefaultMusicQualityOptions();
+
     [HttpPut("QualityOptions")]
     public IActionResult UpdateQualityOptions([FromBody] QualityOptionsModel model)
     {
@@ -72,13 +76,22 @@ public sealed partial class ConfigurationController : ControllerBase
             return BadRequest(new { error = "At least one media quality option is required." });
         }
 
+        // kind "music" edits the music list; anything else the movie/TV list.
+        var music = string.Equals(model?.Kind, "music", StringComparison.OrdinalIgnoreCase);
         return Save(
             configuration =>
             {
-                configuration.QualityOptions = options;
-                configuration.MediaQualityOptions = options.Select(option => option.Name).ToArray();
+                if (music)
+                {
+                    configuration.MusicQualityOptions = options;
+                }
+                else
+                {
+                    configuration.QualityOptions = options;
+                    configuration.MediaQualityOptions = options.Select(option => option.Name).ToArray();
+                }
             },
-            new { options });
+            new { kind = music ? "music" : "video", options });
     }
 
     [HttpPut("MediaOptions")]
@@ -201,6 +214,9 @@ public sealed partial class ConfigurationController : ControllerBase
 
 public sealed class QualityOptionsModel
 {
+    [JsonPropertyName("kind")]
+    public string? Kind { get; set; }
+
     [JsonPropertyName("options")]
     public List<QualityOption>? Options { get; set; }
 }

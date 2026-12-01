@@ -1,4 +1,3 @@
-using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Providers;
@@ -10,28 +9,29 @@ namespace Jellyfin.Plugin.Requests.Services;
 public sealed class MetadataIdentifyService
 {
     private readonly IProviderManager _providerManager;
-    private readonly LibraryAvailabilityService _library;
 
-    public MetadataIdentifyService(IProviderManager providerManager, LibraryAvailabilityService library)
+    public MetadataIdentifyService(IProviderManager providerManager)
     {
         _providerManager = providerManager;
-        _library = library;
     }
 
-    /// <summary>Searches the requested media types in parallel through Jellyfin's metadata providers.</summary>
-    public async Task<IReadOnlyList<MetadataSearchResult>> SearchAsync(
+    /// <summary>
+    /// Movie and TV search through Jellyfin's metadata providers (in parallel). Results are not
+    /// merged yet; the caller merges everything it collected (including music) in one pass.
+    /// </summary>
+    public async Task<List<MetadataSearchResult>> SearchVideoAsync(
         string query,
         IReadOnlyCollection<MediaCategory> categories,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(query) || categories.Count == 0)
+        var results = new List<MetadataSearchResult>();
+        if (string.IsNullOrWhiteSpace(query))
         {
-            return Array.Empty<MetadataSearchResult>();
+            return results;
         }
 
         var name = query.Trim();
         var empty = Task.FromResult<IEnumerable<RemoteSearchResult>>(Array.Empty<RemoteSearchResult>());
-
         var movieTask = categories.Contains(MediaCategory.Movies)
             ? _providerManager.GetRemoteSearchResults<Movie, MovieInfo>(
                 new RemoteSearchQuery<MovieInfo> { SearchInfo = new MovieInfo { Name = name } }, cancellationToken)
@@ -40,20 +40,11 @@ public sealed class MetadataIdentifyService
             ? _providerManager.GetRemoteSearchResults<Series, SeriesInfo>(
                 new RemoteSearchQuery<SeriesInfo> { SearchInfo = new SeriesInfo { Name = name } }, cancellationToken)
             : empty;
-        // Albums, through the built-in MusicBrainz provider (and any other music providers installed).
-        var musicTask = categories.Contains(MediaCategory.Music)
-            ? _providerManager.GetRemoteSearchResults<MusicAlbum, AlbumInfo>(
-                new RemoteSearchQuery<AlbumInfo> { SearchInfo = new AlbumInfo { Name = name } }, cancellationToken)
-            : empty;
 
-        await Task.WhenAll(movieTask, tvTask, musicTask).ConfigureAwait(false);
-
-        var results = new List<MetadataSearchResult>();
+        await Task.WhenAll(movieTask, tvTask).ConfigureAwait(false);
         AppendResults(results, movieTask.Result, "Movie", MediaCategory.Movies);
         AppendResults(results, tvTask.Result, "TV", MediaCategory.TVShows);
-        AppendResults(results, musicTask.Result, "Album", MediaCategory.Music);
-
-        return MergeDuplicates(results, _library);
+        return results;
     }
 
     /// <summary>
@@ -103,16 +94,21 @@ public sealed class MetadataIdentifyService
             var result = results[index];
             foreach (var (provider, id) in result.ProviderIds)
             {
-                if (!string.IsNullOrWhiteSpace(id))
+                // Tracks carry their album's id too (for "In library"); only their own track id
+                // identifies them, or tracks of the same album would merge.
+                var albumIdOnTrack = result.MediaType == "Track" && !MusicIds.IsTrackId(provider);
+                if (!string.IsNullOrWhiteSpace(id) && !albumIdOnTrack)
                 {
-                    Link($"{result.MediaCategory}|id|{provider}:{id.Trim()}", index);
+                    Link($"{result.MediaCategory}/{result.MediaType}|id|{provider}:{id.Trim()}", index);
                 }
             }
 
-            libraryItems[index] = library?.FindItem(result.MediaCategory, result.ProviderIds);
-            if (libraryItems[index] is { } itemId)
+            libraryItems[index] = library?.FindItem(result.MediaCategory, result.ProviderIds, result.MediaType == "Track" ? result.Album : result.Name, result.Artist);
+            // A track maps to its album's library item: it may show "In library", but must never be
+            // linked (that would merge different tracks of the same album).
+            if (libraryItems[index] is { } itemId && result.MediaType != "Track")
             {
-                Link($"{result.MediaCategory}|library|{itemId:N}", index);
+                Link($"{result.MediaCategory}/{result.MediaType}|library|{itemId:N}", index);
             }
         }
 
@@ -155,7 +151,7 @@ public sealed class MetadataIdentifyService
                 continue;
             }
 
-            var key = $"{result.MediaCategory}|{result.ProductionYear}|{NormalizeTitle(result.Name)}";
+            var key = $"{result.MediaCategory}/{result.MediaType}|{result.ProductionYear}|{NormalizeTitle(result.Name)}";
             if (!byTitle.TryGetValue(key, out var group))
             {
                 byTitle[key] = group = new List<int>();
@@ -215,9 +211,12 @@ public sealed class MetadataIdentifyService
             if (libraryByRoot.TryGetValue(root, out var itemId))
             {
                 result.InLibrary = true;
-                foreach (var (provider, id) in library?.GetProviderIds(itemId) ?? new Dictionary<string, string>())
+                if (result.MediaType != "Track")
                 {
-                    result.ProviderIds.TryAdd(provider, id);
+                    foreach (var (provider, id) in library?.GetProviderIds(itemId) ?? new Dictionary<string, string>())
+                    {
+                        result.ProviderIds.TryAdd(provider, id);
+                    }
                 }
             }
 
@@ -226,6 +225,12 @@ public sealed class MetadataIdentifyService
 
         return merged;
     }
+
+    // Jellyfin's TMDB provider returns full-resolution posters (often 2000px and several MB); the
+    // cards are ~150px wide, so ask TMDB for its 342px rendition instead.
+    private static string CardSizedPoster(string? url)
+        => string.IsNullOrEmpty(url) ? string.Empty
+            : url.Replace("image.tmdb.org/t/p/original/", "image.tmdb.org/t/p/w342/", StringComparison.OrdinalIgnoreCase);
 
     // "Project Hail Mary" == "project hail-mary": case, spacing and punctuation don't matter.
     private static string NormalizeTitle(string title)
@@ -263,7 +268,7 @@ public sealed class MetadataIdentifyService
                 Name = result.Name ?? string.Empty,
                 Overview = result.Overview ?? string.Empty,
                 MediaType = mediaType,
-                PosterUrl = result.ImageUrl ?? string.Empty,
+                PosterUrl = CardSizedPoster(result.ImageUrl),
                 ProductionYear = result.ProductionYear,
                 SourceProvider = result.SearchProviderName ?? string.Empty,
                 ProviderIds = new Dictionary<string, string>(providerIds, StringComparer.OrdinalIgnoreCase),
@@ -273,8 +278,13 @@ public sealed class MetadataIdentifyService
         }
     }
 
-    // Which id represents a result, in order of preference (music: MusicBrainz release group).
-    private static readonly string[] PreferredIds = { "Tmdb", "Imdb", "Tvdb", "MusicBrainzReleaseGroup", "MusicBrainzAlbum" };
+    // Which id represents a result, in order of preference. Track ids come first: tracks also carry
+    // their album's id, which must never become the track's own id.
+    private static readonly string[] PreferredIds =
+    {
+        MusicIds.DeezerTrack, MusicIds.MusicBrainzRecording, "Tmdb", "Imdb", "Tvdb",
+        MusicIds.DeezerAlbum, MusicIds.MusicBrainzReleaseGroup, "MusicBrainzAlbum"
+    };
 
     private static string GetProviderId(
         IReadOnlyDictionary<string, string> providerIds,

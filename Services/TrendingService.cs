@@ -98,18 +98,27 @@ public sealed class TrendingService
         return false;
     }
 
-    private async Task<JsonDocument?> GetAsync(string path, string apiKey, CancellationToken cancellationToken)
+    /// <summary>
+    /// A TMDB API request (path like "tv/1399") authenticated with either kind of key: v4 "read
+    /// access tokens" are JWTs sent as a bearer token; v3 keys go in the query string.
+    /// </summary>
+    internal static HttpRequestMessage CreateTmdbRequest(string path, string apiKey)
     {
         var key = apiKey.Trim();
-        // v4 "read access tokens" are JWTs sent as a bearer token; v3 keys go in the query string.
         var isToken = key.StartsWith("eyJ", StringComparison.Ordinal);
-        using var request = new HttpRequestMessage(HttpMethod.Get, ApiBase + path + (isToken ? string.Empty : "?api_key=" + Uri.EscapeDataString(key)));
+        var request = new HttpRequestMessage(HttpMethod.Get, ApiBase + path + (isToken ? string.Empty : "?api_key=" + Uri.EscapeDataString(key)));
         if (isToken)
         {
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         }
 
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        return request;
+    }
+
+    private async Task<JsonDocument?> GetAsync(string path, string apiKey, CancellationToken cancellationToken)
+    {
+        using var request = CreateTmdbRequest(path, apiKey);
 
         try
         {

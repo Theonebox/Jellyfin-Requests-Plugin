@@ -27,6 +27,9 @@ public sealed class MediaRequest
     /// <summary>Album artist, for music requests.</summary>
     public string Artist { get; set; } = string.Empty;
 
+    /// <summary>The album a requested track is on.</summary>
+    public string Album { get; set; } = string.Empty;
+
     public int? ProductionYear { get; set; }
 
     public MediaCategory MediaCategory { get; set; } = MediaCategory.All;

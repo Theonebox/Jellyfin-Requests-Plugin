@@ -12,5 +12,8 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
     {
         serviceCollection.AddSingleton<IStartupFilter, NavigationStartupFilter>();
         serviceCollection.AddSingleton<TrendingService>();
+        serviceCollection.AddSingleton<DeezerService>();
+        serviceCollection.AddSingleton<MusicBrainzService>();
+        serviceCollection.AddSingleton<SeasonService>();
     }
 }

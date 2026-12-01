@@ -32,7 +32,7 @@
                     </label>
                     <label class="requests-media-option">
                         <input id="requestsEnableMusic" type="checkbox">
-                        <span>Music (albums)</span>
+                        <span>Music (albums &amp; tracks)</span>
                     </label>
                 </div>
 
@@ -60,7 +60,11 @@
                 </div>
 
                 <h3 class="requests-config-section-title">Media Quality Options</h3>
-                <p class="fieldDescription">Quality choices offered to users when they submit a request, in the order shown (use the arrows to reorder). Changes save automatically.</p>
+                <p class="fieldDescription">Quality choices offered to users when they submit a request, in the order shown (use the arrows to reorder). Movies and TV shows share one list; music has its own. Changes save automatically.</p>
+                <div class="requests-quality-tabs" role="tablist" aria-label="Quality list">
+                    <button type="button" class="requests-quality-tab requests-quality-tab-active" data-quality-kind="video" role="tab" aria-selected="true">Movies &amp; TV</button>
+                    <button type="button" class="requests-quality-tab" data-quality-kind="music" role="tab" aria-selected="false">Music</button>
+                </div>
                 <div id="requestsQualityOptions"></div>
                 <button type="button" is="emby-button" class="raised emby-button requests-quality-add" id="requestsQualityAdd">Add Quality Option</button>
 
@@ -81,7 +85,7 @@
                         <option value="">All statuses</option>
                     </select>
                     <select id="requestsAdminMediaType" aria-label="Media type filter">
-                        <option value="">All media types</option><option value="Movie">Movie</option><option value="TV Show">TV Show</option><option value="Album">Album</option>
+                        <option value="">All media types</option><option value="Movie">Movie</option><option value="TV Show">TV Show</option><option value="Album">Album</option><option value="Track">Track</option>
                     </select>
                     <select id="requestsAdminSort" aria-label="Sort by">
                         <option value="date">Sort: Request Date</option><option value="title">Sort: Title</option>
@@ -150,6 +154,10 @@
         .requestsConfigPage .requests-quality-row input { flex: 1; }
         .requestsConfigPage .requests-quality-row .requests-quality-name { flex: 1 1 8em; }
         .requestsConfigPage .requests-quality-row .requests-quality-description { flex: 2 1 12em; font-style: italic; }
+        .requestsConfigPage .requests-quality-tabs { display: inline-flex; gap: 0; margin: 0 0 .5em; border: 1px solid rgba(255,255,255,.15); border-radius: .3em; overflow: hidden; }
+        .requestsConfigPage .requests-quality-tab { padding: .45em 1.1em; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; opacity: .7; }
+        .requestsConfigPage .requests-quality-tab + .requests-quality-tab { border-left: 1px solid rgba(255,255,255,.15); }
+        .requestsConfigPage .requests-quality-tab-active { background: #00a4dc; color: #fff; opacity: 1; }
         .requestsConfigPage .requests-trending-key { display: flex; flex-wrap: wrap; gap: .5em; align-items: center; margin-top: .5em; }
         .requestsConfigPage .requests-trending-key input { flex: 1 1 16em; background: #292929; border: 1px solid rgba(255,255,255,.15); border-radius: .2em; color: inherit; font: inherit; padding: .5em .65em; }
         .requestsConfigPage .requests-trending-key .emby-button { margin: 0; }

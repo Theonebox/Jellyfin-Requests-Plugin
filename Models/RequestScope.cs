@@ -6,5 +6,6 @@ public enum RequestScope
     EntireSeries,
     SeasonSelection,
     EpisodeSelection,
-    EntireAlbum
+    EntireAlbum,
+    Track
 }

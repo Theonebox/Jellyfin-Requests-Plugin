@@ -27,9 +27,10 @@
             </form>
 
             <div id="requestsStatus" class="fieldDescription requestsMessage" role="status" aria-live="polite"></div>
-            <div id="requestsResults" class="itemsContainer vertical-wrap requestsResults"></div>
+            <!-- Search results, one side-scrolling row per type (Movies, TV Shows, Albums, Tracks). -->
+            <div id="requestsResults" class="requestsResults"></div>
             <!-- Trending (optional, TMDB): fills the results area while nothing is searched. -->
-            <div id="requestsTrending" class="requestsTrending" hidden></div>
+            <div id="requestsTrending" class="requestsResults requestsTrending" hidden></div>
         </div>
 
         <div class="verticalSection requestsMine">
@@ -66,6 +67,7 @@
                         <legend class="requestsFieldset-legend">What would you like?</legend>
                         <label class="requestsChoice"><input type="radio" name="requestsTvScope" value="EntireSeries" checked><span>Entire series</span></label>
                         <label class="requestsChoice"><input type="radio" name="requestsTvScope" value="SeasonSelection"><span>Specific seasons</span></label>
+                        <div id="requestsSeasonHint" class="fieldDescription requestsSeasonHint" hidden></div>
                         <div id="requestsSeasonList" class="requestsSeasons" hidden></div>
                         <label class="requestsChoice"><input type="radio" name="requestsTvScope" value="EpisodeSelection"><span>Specific episodes</span></label>
                         <div id="requestsEpisodeList" class="inputContainer requestsEpisodes" hidden>

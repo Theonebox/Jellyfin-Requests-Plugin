@@ -29,6 +29,10 @@ public sealed class MetadataSearchResult
     [JsonPropertyName("artist")]
     public string Artist { get; set; } = string.Empty;
 
+    /// <summary>The album a track is on, for track results.</summary>
+    [JsonPropertyName("album")]
+    public string Album { get; set; } = string.Empty;
+
     [JsonPropertyName("providerIds")]
     public Dictionary<string, string> ProviderIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 

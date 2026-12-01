@@ -127,9 +127,20 @@
     // Dashboard and other administrator-only routes, e.g. #/dashboard/plugins, #/configurationpage?name=…
     const DASHBOARD_ROUTE = /^#?\/?(dashboard|configurationpage|metadata|edititemmetadata|librarysetup|networking|devices|serveractivity|userprofiles|useredit|scheduledtasks|plugins)(\/|\?|\.html|$)/i;
 
+    // Sign-in and setup screens. The client can still remember the last user there (e.g. after the
+    // session expired), so being "authenticated" isn't enough to show the button.
+    const SIGNED_OUT_ROUTE = /^#?\/?(login|selectserver|addserver|forgotpassword|forgotpasswordpin|wizard|startup|connectlogin)(\/|\?|\.html|$)/i;
+
+    function currentRoute() {
+        return (window.location.hash || "").replace(/^#!?/, "") || window.location.pathname.replace(/^.*\/web\/?/, "/");
+    }
+
     function isDashboardRoute() {
-        const route = (window.location.hash || "").replace(/^#!?/, "") || window.location.pathname.replace(/^.*\/web\/?/, "/");
-        return DASHBOARD_ROUTE.test(route);
+        return DASHBOARD_ROUTE.test(currentRoute());
+    }
+
+    function isSignedOutRoute() {
+        return SIGNED_OUT_ROUTE.test(currentRoute());
     }
 
     function isVisible(element) {
@@ -212,7 +223,7 @@
 
         // No button when signed out, or on the administrator dashboard (its own layout with a
         // side drawer; requests are managed from the dashboard's Requests entry there).
-        if (!isAuthenticated() || isDashboardRoute()) {
+        if (!isAuthenticated() || isSignedOutRoute() || isDashboardRoute()) {
             if (button) {
                 button.remove();
             }

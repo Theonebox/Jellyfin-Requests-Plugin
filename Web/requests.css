@@ -153,15 +153,11 @@
 
 /* ---------- result cards (Jellyfin card markup) ---------- */
 
-:where(.requestsResults.vertical-wrap) {
-    display: flex;
-    flex-wrap: wrap;
-}
-
 :where(.requestsResults .card) {
     box-sizing: border-box;
     display: block;
-    width: 160px;
+    flex: 0 0 auto;
+    width: 9.5em;
     padding: 0;
     border: 0;
     margin: 0;
@@ -431,9 +427,18 @@
     white-space: nowrap;
 }
 
+/* min-height: 0 lets the content shrink below its natural height inside the flex column, so it
+   scrolls all the way down instead of getting stuck partway (the cause of the "stuck" notes box). */
 .requestsDialog .formDialogContent {
     flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+}
+
+.requestsSeasonHint {
+    margin: .25em 0 .25em 1.75em;
 }
 
 :where(.requestsDialog .dialogContentInner) {
@@ -558,6 +563,36 @@
 
 .requestsCard-skeleton {
     pointer-events: none;
+}
+
+.requestsRow.requestsRow-loading .requestsRow-title {
+    flex-grow: 0;
+    margin-right: .5em;
+}
+
+/* Spinner next to a row title while that row loads (music). It's a progress indicator, not
+   decoration, so it spins even with animations off (slower for reduced motion). */
+.requestsSpinner {
+    flex: none;
+    width: 1.1em;
+    height: 1.1em;
+    border: .16em solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    opacity: .7;
+    animation: requestsSpin .8s linear infinite;
+}
+
+@keyframes requestsSpin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .requestsSpinner {
+        animation-duration: 2.4s;
+    }
 }
 
 .requestsSkeleton {
@@ -734,19 +769,67 @@
     padding-bottom: 100%;
 }
 
-/* ---------- trending (in place of results while nothing is searched) ---------- */
+/* ---------- rows: search results and trending, one side-scrolling row per group ---------- */
 
 .requestsTrending[hidden] {
     display: none;
 }
 
-.requestsTrending-section + .requestsTrending-section {
-    margin-top: 1.5em;
+.requestsRow {
+    margin-bottom: 1.25em;
 }
 
-.requestsTrending-title {
-    margin: .25em 0 .25em .6em;
-    font-size: 1.1em;
-    font-weight: 600;
-    opacity: .85;
+.requestsRow-header {
+    display: flex;
+    align-items: center;
+    gap: .25em;
+}
+
+.requestsRow .requestsRow-title {
+    flex: 1 1 auto;
+    margin: .25em 0;
+}
+
+.requestsRow-scroll .requestsIcon {
+    width: 1.5em;
+    height: 1.5em;
+    fill: currentColor;
+}
+
+.requestsRow-scroll:disabled {
+    opacity: .3;
+    cursor: default;
+}
+
+/* Rows that fit on screen need no arrows. */
+.requestsRow-fits .requestsRow-scroll {
+    visibility: hidden;
+}
+
+/* Jellyfin's scrollSlider styles this when loaded; these are the essentials. */
+.requestsRow-items {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x proximity;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+    -webkit-overflow-scrolling: touch;
+}
+
+.requestsRow-items > .card {
+    scroll-snap-align: start;
+}
+
+/* Fallback card widths when Jellyfin's card CSS isn't loaded (zero specificity, theme wins). */
+:where(.requestsRow-items .overflowSquareCard) {
+    width: 10em;
+}
+
+/* Touch devices scroll by swiping, so the arrows would only take space. */
+@media (hover: none) {
+    .requestsRow-scroll {
+        display: none;
+    }
 }

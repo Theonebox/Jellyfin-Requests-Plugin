@@ -104,7 +104,8 @@ export default function (view, params) {
 
     const state = {
         requests: [],
-        qualityOptions: [],
+        quality: { video: [], music: [] }, // quality options per list (Movies & TV, Music)
+        qualityKind: "video", // which list the Media Quality tabs show
         statuses: [], // [{ id, name, color, icon }] in display order; the first is given to new requests
         icons: [], // [{ key, label, path }] the icons a status can use (from the server)
         descending: true,
@@ -112,6 +113,12 @@ export default function (view, params) {
         isAdministrator: null,
         tmdbKeySet: false
     };
+
+    // The quality editor works on whichever list the tabs selected.
+    Object.defineProperty(state, "qualityOptions", {
+        get: () => state.quality[state.qualityKind],
+        set: (options) => { state.quality[state.qualityKind] = options; }
+    });
 
     function setMessage(selector, text, isError) {
         const element = $(selector);
@@ -158,6 +165,8 @@ export default function (view, params) {
         });
         if (name === "requests") {
             loadRequests();
+        } else if (state.generalLoaded) {
+            refreshDiagnostics();
         }
     }
 
@@ -220,9 +229,10 @@ export default function (view, params) {
     }
 
     async function saveQualityOptions(options, focusLast) {
+        const kind = state.qualityKind; // the tabs may switch while the save is in flight
         try {
-            const result = await api("Requests/Configuration/QualityOptions", "PUT", { options: options });
-            state.qualityOptions = normalizeQuality(value(result, "options") || options);
+            const result = await api("Requests/Configuration/QualityOptions", "PUT", { kind: kind, options: options });
+            state.quality[kind] = normalizeQuality(value(result, "options") || options);
             setMessage("#requestsGeneralMessage", "Quality options saved.");
         } catch (error) {
             setMessage("#requestsGeneralMessage", error.message, true);
@@ -471,6 +481,30 @@ export default function (view, params) {
         }
     }
 
+    // Version and request totals; result is { ok, value } or { ok: false, error }.
+    function showDiagnostics(diagnostics) {
+        if (diagnostics.ok) {
+            const d = diagnostics.value;
+            $("#requestsGeneralVersion").textContent = value(d, "pluginVersion") || "Unknown";
+            const counts = value(d, "statusCounts") || {};
+            $("#requestsGeneralTotals").textContent = [`${value(d, "totalRequests") || 0} total`]
+                .concat(Object.entries(counts).map(([id, count]) => `${count} ${statusLabel(id)}`))
+                .join(" · ");
+        } else {
+            $("#requestsGeneralVersion").textContent = diagnostics.error.message;
+            $("#requestsGeneralTotals").textContent = "Unavailable";
+        }
+    }
+
+    // The totals change whenever requests are managed on the other tab; refresh them on return.
+    async function refreshDiagnostics() {
+        try {
+            showDiagnostics({ ok: true, value: await api("Requests/Configuration/Diagnostics") });
+        } catch (error) {
+            showDiagnostics({ ok: false, error: error });
+        }
+    }
+
     async function loadGeneral() {
         const settle = (promise) => promise.then(
             (result) => ({ ok: true, value: result }),
@@ -487,7 +521,8 @@ export default function (view, params) {
             state.icons = (value(s, "statusIcons") || []).map((icon) => ({ key: value(icon, "key"), label: value(icon, "label"), path: value(icon, "path") }));
             state.statuses = normalizeStatuses(value(s, "statusOptions"));
             renderStatusOptions();
-            state.qualityOptions = normalizeQuality(value(s, "qualityOptions"));
+            state.quality.video = normalizeQuality(value(s, "qualityOptions"));
+            state.quality.music = normalizeQuality(value(s, "musicQualityOptions"));
             renderQualityOptions();
             $("#requestsEnableMovies").checked = Boolean(value(s, "movies"));
             $("#requestsEnableTvShows").checked = Boolean(value(s, "tvShows"));
@@ -500,22 +535,14 @@ export default function (view, params) {
             $("#requestsStatusOptions").textContent = settings.error.message;
         }
 
-        if (diagnostics.ok) {
-            const d = diagnostics.value;
-            $("#requestsGeneralVersion").textContent = value(d, "pluginVersion") || "Unknown";
-            const counts = value(d, "statusCounts") || {};
-            $("#requestsGeneralTotals").textContent = [`${value(d, "totalRequests") || 0} total`]
-                .concat(Object.entries(counts).map(([id, count]) => `${count} ${statusLabel(id)}`))
-                .join(" · ");
-        } else {
-            $("#requestsGeneralVersion").textContent = diagnostics.error.message;
-            $("#requestsGeneralTotals").textContent = "Unavailable";
-        }
+        showDiagnostics(diagnostics);
 
         if (providers.ok) {
             const sources = value(providers.value, "metadataSources") || [];
             const status = value(providers.value, "status") || "Unknown";
-            $("#requestsGeneralProviderStatus").textContent = sources.length ? `${status} (${sources.join(", ")})` : status;
+            const music = value(providers.value, "musicSources");
+            $("#requestsGeneralProviderStatus").textContent = (sources.length ? `${status} (${sources.join(", ")})` : status)
+                + (music ? `. Music: ${music}.` : "");
         } else {
             $("#requestsGeneralProviderStatus").textContent = providers.error.message;
         }
@@ -591,7 +618,7 @@ export default function (view, params) {
             ["Year", year],
             ["Requester", value(request, "userName")],
             ["Request Date", formatDate(value(request, "requestedAtUtc"))],
-            ["Media Type", [value(request, "mediaType"), value(request, "artist"), scopeLabel(request)].filter(Boolean).join(" · ")],
+            ["Media Type", [value(request, "mediaType"), value(request, "artist"), value(request, "album"), scopeLabel(request)].filter(Boolean).join(" · ")],
             ["Quality", value(request, "mediaQuality")],
             ["Status", statusLabel(value(request, "status"))],
             ["Status History", history],
@@ -678,7 +705,7 @@ export default function (view, params) {
             `<td>${posterUrl ? `<img src="${escapeHtml(posterUrl)}" alt="" loading="lazy">` : ""}</td>`
             + `<td><button type="button" class="requests-admin-title" data-details>${escapeHtml(value(request, "title") || "Untitled")}</button>`
             // Type, plus what was requested for TV (seasons/episodes); movies need no scope.
-            + `<div class="fieldDescription">${escapeHtml([value(request, "mediaType"), value(request, "artist"), scopeLabel(request)].filter(Boolean).join(" · "))}</div></td>`
+            + `<div class="fieldDescription">${escapeHtml([value(request, "mediaType"), value(request, "artist"), value(request, "album"), scopeLabel(request)].filter(Boolean).join(" · "))}</div></td>`
             + `<td>${escapeHtml(value(request, "userName") || "Unknown")}</td>`
             + `<td>${escapeHtml(formatDate(value(request, "requestedAtUtc")))}</td>`
             + `<td>${escapeHtml(value(request, "mediaQuality") || "")}</td>`
@@ -816,6 +843,19 @@ export default function (view, params) {
             name = `New option ${suffix++}`;
         }
         saveQualityOptions(state.qualityOptions.concat({ name: name, description: "" }), true);
+    });
+
+    // Movies & TV / Music quality tabs.
+    view.querySelectorAll(".requests-quality-tab").forEach(function (tab) {
+        tab.addEventListener("click", function () {
+            state.qualityKind = tab.dataset.qualityKind;
+            view.querySelectorAll(".requests-quality-tab").forEach(function (other) {
+                const active = other === tab;
+                other.classList.toggle("requests-quality-tab-active", active);
+                other.setAttribute("aria-selected", String(active));
+            });
+            renderQualityOptions();
+        });
     });
 
     $("#requestsStatusAdd").addEventListener("click", function () {

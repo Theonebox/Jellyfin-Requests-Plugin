@@ -84,23 +84,12 @@ public sealed class TrendingController : ControllerBase
     // Copies so the shared cache isn't modified, then marks library/request state like search does.
     private static List<MetadataSearchResult> Annotate(IReadOnlyList<MetadataSearchResult> items)
     {
-        var copies = items.Select(item => new MetadataSearchResult
-        {
-            ProviderId = item.ProviderId,
-            Name = item.Name,
-            Overview = item.Overview,
-            MediaType = item.MediaType,
-            MediaCategory = item.MediaCategory,
-            PosterUrl = item.PosterUrl,
-            ProductionYear = item.ProductionYear,
-            SourceProvider = item.SourceProvider,
-            ProviderIds = new Dictionary<string, string>(item.ProviderIds, StringComparer.OrdinalIgnoreCase)
-        }).ToList();
+        var copies = items.Select(SearchController.Copy).ToList();
 
         var merged = MetadataIdentifyService.MergeDuplicates(copies, Plugin.LibraryAvailability);
         foreach (var result in merged)
         {
-            result.RequestStatus = Plugin.Requests?.FindExistingStatus(result.MediaCategory, result.ProviderId, result.ProviderIds);
+            result.RequestStatus = Plugin.Requests?.FindExistingStatus(result.MediaCategory, result.MediaType, result.ProviderId, result.ProviderIds);
         }
 
         return merged;
